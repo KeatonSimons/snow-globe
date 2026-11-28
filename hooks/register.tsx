@@ -5,10 +5,11 @@ import type { SceneKind } from '../types'
 import { sceneSvg } from './scene'
 import { spaceSvg } from './space'
 import { reefSvg } from './reef'
+import { addBody, classify, compacted, emptyLedger, endTurn, estTokens, noteWrite, summaryTokens, view, type Ledger } from './ledger'
 
 // A living backdrop for the Claude desktop app whose scene changes as this conversation's context window fills.
 // Three scenes:
-//   space: a supermassive black hole at the heart of a galaxy grows and eats the galaxy, then starts anew (the default)
+//   space: a supermassive black hole at the heart of a galaxy, fed by what this conversation actually loads (the default)
 //   snow:  snow piles up in a snow globe and a snowman builds himself
 //   reef:  a coral reef grows and fills with fish
 // /snowglobe space | snow | reef | off picks one. The choice is kept in the mod's own store, so it lasts across sessions,
@@ -22,11 +23,33 @@ const TINT: Record<SceneKind, string> = { snow: '#0f1c36', space: '#070816', ree
 
 const fill = atom({ plugin: 'snow-globe', key: 'fill' } as const, null)
 const kind = atom({ plugin: 'snow-globe', key: 'kind' } as const, DEFAULT as SceneKind)
+// What this session has loaded into its context window: one body per item (see ledger.ts).
+const ledger = atom({ plugin: 'snow-globe', key: 'ledger' } as const, null, { shape: 'ledger-1' })
+const led = async ($: EngineInterface, fn: (l: Ledger) => Ledger) => update($, ledger, l => fn(l ?? emptyLedger()))
+
+// The black hole only watches: it must never break a session. Every ledger hook observes, returns the result untouched,
+// and a failure is said once on the status line.
+let toldFailure = false
+function viewerFailed($: EngineInterface, where: string, err: unknown) {
+  if (toldFailure) return
+  toldFailure = true
+  try { $.ui.status(`Black hole: couldn't record ${where} (${err instanceof Error ? err.message.slice(0, 60) : 'error'}); the scene may lag`) } catch { /* nothing more to do */ }
+}
+// The fixed instructions (system prompt, tools, MCP tools, CLAUDE.md and memory files): every used row of /context but Messages.
+async function readCore($: EngineInterface) {
+  try {
+    const u = await $.session.usage({ breakdown: 'summary' } as never) as { context?: { breakdown?: { categories?: { name: string; tokens: number; kind: string }[]; totalTokens?: number; rawMaxTokens?: number } } }
+    const b = u?.context?.breakdown
+    if (!b?.categories) return
+    const core = b.categories.filter(c => c.kind === 'used' && !/^messages$/i.test(c.name)).reduce((s, c) => s + (c.tokens || 0), 0)
+    await led($, l => ({ ...l, core, used: b.totalTokens ?? l.used, window: b.rawMaxTokens ?? l.window }))
+  } catch (err) { viewerFailed($, 'the /context breakdown', err) }
+}
 
 type Choice = SceneKind | 'off'
 // What this module last put on screen. A reload starts it over, so the first read always applies.
 let applied: Choice | null = null
-// After a compaction (the window drops by 25+ points) the black hole collapses in a flash and starts anew, shown for 40 s.
+// After a compaction the black hole collapses in a flash and starts anew, shown for 40 s.
 let burstUntil = 0
 
 async function setTheme($: EngineInterface, k: SceneKind) {
@@ -109,6 +132,11 @@ export const register: Register = on => {
     await applyChoice($, await readChoice($))
     const usage = await $.session.usage()
     await update($, fill, () => usage.context.percent ?? null)
+    try {
+      const c = usage.context as { tokens?: number; window?: number }
+      await led($, l => ({ ...l, used: c.tokens ?? l.used, window: c.window ?? l.window, measuredId: l.nextId }))
+    } catch (err) { viewerFailed($, 'the window size', err) }
+    await readCore($)
     // A reload runs session.start again and drops the old timer, so it is never doubled.
     // If the app could not draw the backdrop yet, this tries again.
     $.clock.every(RETRY_EVERY_MS, async () => applyChoice($, await readChoice($)))
@@ -120,10 +148,69 @@ export const register: Register = on => {
     if (e.changed.includes('context')) {
       const prev = await read($, fill)
       const now = e.context.percent ?? null
-      if (prev != null && now != null && prev - now >= 25) burstUntil = (await $.clock.now()) + 40_000
+      // A drop of 25+ points with no compaction seen (a /clear, say) still flashes and starts the hole anew.
+      const l = await read($, ledger)
+      const t = await $.clock.now()
+      const sawCompact = l?.worm != null && t - l.worm.at < 60_000
+      if (prev != null && now != null && prev - now >= 25 && !sawCompact) {
+        burstUntil = t + 40_000
+        // the old items are gone: keep only what is still true (the core, the window)
+        try { await led($, x => ({ ...emptyLedger(), core: x.core, window: x.window, turn: x.turn, nextId: x.nextId, measuredId: x.nextId })) } catch (err) { viewerFailed($, 'a cleared window', err) }
+      }
       await update($, fill, () => now)
+      try {
+        const c = e.context as { tokens?: number; window?: number }
+        if (typeof c.tokens === 'number') await led($, x => ({ ...x, used: c.tokens!, window: c.window ?? x.window, measuredId: x.nextId }))
+      } catch (err) { viewerFailed($, 'the window fill', err) }
     }
     return next(e)
+  })
+
+  // A turn ends: last turn's items cross into the hole.
+  on('turn.complete', async ($, e, next) => {
+    try { await led($, endTurn) } catch (err) { viewerFailed($, 'the end of a turn', err) }
+    return next(e)
+  })
+
+  // Every tool result that lands in the main conversation's context becomes one body. Observe only: the call runs untouched.
+  on('tool.call', async ($, e, next) => {
+    const r = await next(e)
+    try {
+      const ev = e as unknown as Record<string, unknown> & { tool: string; agentId?: string }
+      if (!ev.agentId && r.deny === undefined) {
+        const c = classify(ev.tool, ev, (r as { result?: unknown }).result, r.text)
+        const path = typeof ev.file_path === 'string' ? ev.file_path : ''
+        const wrote = ev.tool === 'Write' ? String(ev.content ?? '') : ev.tool === 'Edit' ? String(ev.new_string ?? '') : ''
+        await led($, l => {
+          const x = addBody(l, c.kind, c.tokens, c.label)
+          return path && wrote && !r.isError ? noteWrite(x, path, wrote.length, ev.tool === 'Write') : x
+        })
+      }
+    } catch (err) { viewerFailed($, 'a tool result', err) }
+    return r
+  })
+
+  // Your typed message is a comet (pastes expanded). Messages the app queued itself (isMeta) are not yours and make none.
+  on('prompt.submit', async ($, e, next) => {
+    try {
+      const ev = e as unknown as { text?: string; isMeta?: true }
+      if (!ev.isMeta && ev.text) await led($, l => addBody(l, 'comet', estTokens(ev.text!.length), 'your message'))
+    } catch (err) { viewerFailed($, 'your message', err) }
+    return next(e)
+  })
+
+  // A real compaction: the hole flashes, and a wormhole carries the summary and this session's memory writes out of it.
+  on('session.compact', async ($, e, next) => {
+    const r = await next(e)
+    try {
+      if (e.trigger !== 'precompute' && !e.agentId && r && !r.skip && r.messages) {
+        const summary = summaryTokens(r.messages)
+        const at = await $.clock.now()
+        await led($, l => compacted(l, at, summary, r.tokensAfter ?? null))
+        burstUntil = at + 40_000
+      }
+    } catch (err) { viewerFailed($, 'the compaction', err) }
+    return r
   })
 
   on('command.run', { command: 'snowglobe' }, async ($, e) => {
@@ -158,10 +245,14 @@ export const register: Register = on => {
     const k = (await read($, kind)) ?? DEFAULT
     const step = pct == null ? null : Math.round(pct / 5) * 5
     const burst = k === 'space' && (await $.clock.now()) < burstUntil
-    const svg = k === 'space' ? spaceSvg(step, { burst }) : k === 'reef' ? reefSvg(step) : sceneSvg(step)
+    const l = k === 'space' ? await read($, ledger) : null
+    const ctx = l ? view(l, await $.clock.now()) : undefined
+    let svg = k === 'space' ? spaceSvg(step, { burst, ctx }) : k === 'reef' ? reefSvg(step) : sceneSvg(step)
+    if (k === 'space' && svg.length > 128_000) svg = spaceSvg(step, { burst, ctx, lite: true }) // stay under the app's 131,072-char limit
+    if (k === 'space' && svg.length > 128_000 && ctx) svg = spaceSvg(step, { burst, ctx: { ...ctx, bodies: ctx.bodies.slice(-20) }, lite: true })
     const alt =
       k === 'space'
-        ? `A supermassive black hole at the heart of a galaxy. It grows as this conversation fills; the conversation is ${pct ?? 0}% full.`
+        ? `A supermassive black hole at the heart of a galaxy, fed by what this conversation has loaded: files are planets, images are stars, web pages are gas clouds, other tool output is dust, your messages are comets${ctx ? ` (${ctx.bodies.length} falling in now)` : ''}. The conversation is ${pct ?? 0}% full.`
         : k === 'reef'
           ? `An underwater coral reef with fish. It grows as this conversation fills; the conversation is ${pct ?? 0}% full.`
           : `A snow globe at night: a little cabin, pine trees and falling snow. The snow on the ground is ${pct ?? 0}% deep, as full as this conversation.`

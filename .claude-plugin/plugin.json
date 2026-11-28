@@ -1,7 +1,7 @@
 {
   "name": "snow-globe",
-  "version": "1.0.0",
-  "description": "A living backdrop for the Claude desktop app: a black hole that eats its galaxy as your conversation fills, plus a snow globe and a coral reef.",
+  "version": "1.1.0",
+  "description": "A living backdrop for the Claude desktop app: a black hole fed by what your conversation actually loads, growing as the context window fills, plus a snow globe and a coral reef.",
   "types": "./types/index.d.ts",
   "license": "MIT",
   "author": {

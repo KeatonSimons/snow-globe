@@ -1,3 +1,4 @@
+import { bodyPx, scalePx, type BodyKind, type CtxView, type WormBody } from './ledger'
 // The galaxy scene as one SVG document. Pure: same fill in, same picture out.
 // fill = how full the conversation's context window is, 0..100 (null = not measured yet).
 //
@@ -157,7 +158,7 @@ export const KM_PX = 71492 / R_JUP
 export const R_STAR = R_JUP * 107277 / 71492 // Proxima Centauri: 1.50 Jupiter radii
 export const M_STAR = 0.1221 // Proxima's mass in solar masses
 export const M_JUP = 9.546e-4 // Jupiter's mass in solar masses
-export const holeRs = (k: number) => 10 + 170 * Math.pow(k, 0.75) // the shadow's radius in px (unchanged from 0.2.6)
+export const holeRs = (k: number) => 10 + 170 * Math.pow(k, 0.75) // the shadow's radius in px
 export const holeMass = (rs: number) => rs / 2.6 * KM_PX / 2.95 // solar masses
 // tidal radius: a body of radius R and mass m (M☉) is pulled apart inside R_t = R (M / m)^(1/3)
 export const tidalR = (R: number, m: number, M: number) => R * Math.cbrt(M / m)
@@ -175,7 +176,7 @@ function sky(th: number, d: number, T: number, pa: number): [number, number] {
   return [CX + x0 * c - y0 * s, CY + x0 * s + y0 * c]
 }
 // Debris falling from a body's orbit into the disk: radius drops from r0 to r1 while the plane is torqued from (T0, pa0) into the
-// disk's plane, so every stream ENDS in the disk (0.2.6 rule). Angles decrease = the disk's sense of rotation (left side approaching).
+// disk's plane, so every stream ENDS in the disk. Angles decrease = the disk's sense of rotation (left side approaching).
 function fallPath(a0: number, r0: number, r1: number, turns: number, T0: number, pa0: number, steps = 56, bend = 2.6) {
   let d = ''
   for (let j = 0; j <= steps; j++) {
@@ -240,7 +241,7 @@ function tornStar(k: number, rs: number, diskIn: number) {
 <path d="${bound}" pathLength="1" stroke-dasharray="${f2(reach)} 2" fill="none" stroke="url(#tsg)" stroke-width="${f1(1.6 + sw * 0.35)}" stroke-linecap="round" opacity="0.92" filter="url(#soft)"/>` : ''
   // the teardrop: a sphere of radius R drawn out toward the hole, its tip feeding the stream
   const L = R * (1 + 2.6 * stretch)
-  // 0.2.8: tides stretch a star from BOTH ends (the near side is pulled toward the hole, the far side left behind), so it is drawn as
+  // Tides stretch a star from BOTH ends (the near side is pulled toward the hole, the far side left behind), so it is drawn as
   // a spindle: the long tip feeds the bound stream, the shorter back tip feeds the unbound tail flung outward.
   const drop = (len: number) => {
     const aa = Math.acos(Math.min(0.999, R / Math.max(len, R * 1.001)))
@@ -297,7 +298,7 @@ function tornPlanet(k: number, rs: number, diskIn: number, r: () => number) {
   const broken = u >= PL_PERI + 0.06
   const s = R_JUP / 10 // the planet is drawn at radius 10 and scaled to its true size
   // Body (fixed bands + a ring system, tilted as seen from here) and its lighting (day side toward the disk, night side away) are
-  // drawn separately, so the bands do not swing round with the light. 0.2.8: no rings. Jupiter's real rings are
+  // drawn separately, so the bands do not swing round with the light. No rings: Jupiter's real rings are
   // too faint to see, and drawn rings span wider than the red dwarf (1.5 Jupiter radii), so the star would not read as the bigger body.
   const squeeze = u > PL_PERI - 0.08 && !broken ? 1.35 : 1 // drawn out toward the hole just before it breaks
   const planet = `<g transform="translate(${f1(x)} ${f1(y)}) scale(${f2(s)}) rotate(${f1(toward)}) scale(${f2(squeeze)} 1) rotate(${f1(-toward)})">
@@ -367,15 +368,22 @@ function rain(k: number, rs: number, diskOut: number, r: () => number) {
   return out
 }
 
-// ≥90%: gigantic and unstable — shock rings pulse out from the disk.
-function unstable(k: number, rs: number, diskOut: number) {
-  if (k < 0.9) return ''
-  const u = (k - 0.9) / 0.1
-  let out = ''
-  for (let i = 0; i < 3; i++) {
-    out += `<ellipse cx="${CX}" cy="${CY}" rx="${f1(diskOut)}" ry="${f1(diskOut * DTILT)}" fill="none" stroke="#bfe0ff" stroke-width="14" filter="url(#soft2)" opacity="0"><animate attributeName="rx" values="${f1(diskOut)};${f1(diskOut * 1.7)}" dur="3s" begin="${i}s" repeatCount="indefinite"/><animate attributeName="ry" values="${f1(diskOut * DTILT)};${f1(diskOut * 1.7 * DTILT)}" dur="3s" begin="${i}s" repeatCount="indefinite"/><animate attributeName="opacity" values="${f2(0.18 + 0.3 * u)};0" dur="3s" begin="${i}s" repeatCount="indefinite"/></ellipse>`
-  }
-  return out
+// ≥90%: gigantic and unstable — a slow shock ring leaves the disk.
+// Three blurred rings one second apart, each starting at full brightness, read as flashing, and re-blurring three huge growing
+// shapes every frame made a busy computer stutter. So the whole ≥90% state is CALM: ONE soft ring at a time, one every RING_S seconds,
+// easing in and out (it is invisible at the moment it restarts, so a redraw never pops), and NO SVG filter on anything animated.
+// The ring's softness is four concentric strokes stacked into a soft profile (no crisp line), and it grows by a scale transform
+// (the band widens a little as it races out and fades, like a real shock front).
+export const CALM_K = 0.9
+export const RING_S = 3.6
+const EASE2 = 'calcMode="spline" keySplines="0.42 0 0.58 1;0.42 0 0.58 1"'
+function unstable(k: number, diskOut: number) {
+  if (k < CALM_K) return ''
+  const u = Math.min(1, (k - CALM_K) / (1 - CALM_K))
+  const a = 0.06 + 0.04 * u // each band's peak; four stacked ≈ 0.22 at the band's middle at 90%, 0.34 at 100%
+  const band = (w: number) =>
+    `<ellipse rx="${f1(diskOut)}" ry="${f1(diskOut * DTILT)}" fill="none" stroke="#bfe0ff" stroke-width="${w}" stroke-opacity="0"><animate attributeName="stroke-opacity" values="0;${f2(a)};0" keyTimes="0;0.3;1" ${EASE2} dur="${RING_S}s" repeatCount="indefinite"/></ellipse>`
+  return `<g id="unstable" transform="translate(${CX} ${CY})"><g><animateTransform attributeName="transform" type="scale" values="1.02;1.6" keyTimes="0;1" calcMode="spline" keySplines="0.2 0.55 0.35 1" dur="${RING_S}s" repeatCount="indefinite"/>${band(26)}${band(18)}${band(11)}${band(5)}</g></g>`
 }
 
 // After a compaction: the giant collapses in a flash and a new, small hole begins (plays once).
@@ -390,13 +398,140 @@ function burst() {
   }
 }
 
-export function spaceSvg(fill: number | null, opts: { burst?: boolean } = {}): string {
+// ── THE REAL CONTEXT. Every body below is one item that entered this session's context window,
+//    sized on the hole's own token scale (radius ∝ tokens^(1/3), so volume ∝ tokens). See ledger.ts for the mapping and estimator.
+const GOLD = 2.39996 // golden angle: bodies spread round the hole without clumping
+function orbit(th: number, d0: number, d1: number, turns: number, T: number, steps = 10) {
+  let d = ''
+  for (let j = 0; j <= steps; j++) {
+    const u = j / steps
+    const [x, y] = sky(th + u * turns, d0 + (d1 - d0) * u, T + (DTILT - T) * u * 0.5, 0)
+    d += `${j ? 'L' : 'M'}${f1(x)} ${f1(y)}`
+  }
+  return d
+}
+// `calm` (≥90%): the art moves, so it carries no filter; the gas cloud's gradients already fade to nothing at the edge.
+function bodyArt(kind: BodyKind, R: number, id: number, toward: number, calm = false) {
+  const rot = `rotate(${f1(toward)})`
+  if (kind === 'planet') return `<circle r="${f1(R)}" fill="url(#jupB)" transform="rotate(${(id * 37) % 41 - 20})"/><circle r="${f1(R)}" fill="url(#jupNight)" transform="${rot}"/>`
+  if (kind === 'star') return `<circle r="${f1(R * 2.4)}" fill="url(#corona)" opacity="0.8"/><circle r="${f1(R)}" fill="url(#sunBody)"/>`
+  if (kind === 'gas') return `<g${calm ? '' : ' filter="url(#soft2)"'}><ellipse rx="${f1(R * 1.25)}" ry="${f1(R * 0.8)}" fill="url(#gasA)"/><ellipse cx="${f1(R * 0.45)}" cy="${f1(-R * 0.3)}" rx="${f1(R)}" ry="${f1(R * 0.7)}" fill="url(#gasB)"/><ellipse cx="${f1(-R * 0.55)}" cy="${f1(R * 0.25)}" rx="${f1(R * 0.85)}" ry="${f1(R * 0.6)}" fill="url(#gasA)"/></g>`
+  if (kind === 'comet') {
+    const L = R * 7 + 24
+    return `<g transform="${rot}"><path d="M0 ${f1(-R * 0.95)}L${f1(-L)} 0L0 ${f1(R * 0.95)}Z" fill="url(#cometT)"${calm ? '' : ' filter="url(#soft)"'}/></g><circle r="${f1(R * 1.8)}" fill="url(#cometG)"/><circle r="${f1(R)}" fill="#f2fbff"/>`
+  }
+  // dust: a loose clump of grains
+  const r = rng(id * 7919)
+  let g = `<circle r="${f1(R * 1.35)}" fill="url(#dust)"/>`
+  let p = ''
+  for (let i = 0; i < 9; i++) {
+    const a = r() * Math.PI * 2
+    const q = R * Math.sqrt(r())
+    p += `M${f1(Math.cos(a) * q)} ${f1(Math.sin(a) * q)}h0`
+  }
+  return g + `<path d="${p}" stroke="#d9c4a2" stroke-width="${f1(Math.max(1.2, R * 0.32))}" stroke-linecap="round" opacity="0.9"/>`
+}
+const STREAM: Record<BodyKind, string> = { planet: '#e0b98a', star: '#ff9a5a', gas: '#c9a8ff', dust: '#cdb89a', comet: '#cfeaff' }
+function ctxBodies(ctx: CtxView, rs: number, diskOut: number, diskIn: number, lite: boolean, calm = false) {
+  let back = ''
+  let front = ''
+  for (const b of ctx.bodies) {
+    const R = bodyPx(b.tokens, ctx.window)
+    const th = b.id * GOLD
+    const T = b.kind === 'comet' ? 0.62 : TILT
+    const j = (b.id * 0.61803) % 1
+    // age 0 = arrived this turn, out at the edge; age 1 = last turn's, close in and being torn
+    const d0 = b.age <= 0 ? 520 + 200 * j : Math.max(diskOut * 1.15 + R * 1.6, 300 + 120 * j)
+    const d1 = b.age <= 0 ? d0 * 0.82 : Math.max(diskOut * 1.02 + R, d0 * 0.75)
+    const turns = b.age <= 0 ? -0.35 : -0.6
+    const [x, y] = sky(th, d0, T, 0)
+    const toward = Math.atan2(CY - y, CX - x) * 180 / Math.PI
+    const torn = b.age >= 1
+    const art = bodyArt(b.kind, R, b.id, toward, calm)
+    // torn: the body stays round and is drawn out into a tidal tail that points at the hole (a squashed body reads as a
+    // cut-out sticker), the way the torn star becomes a spindle
+    const tail = torn ? `<g transform="rotate(${f1(toward)})"><path d="M${f1(-R * 0.2)} ${f1(-R * 0.8)}Q${f1(R * 2.2)} 0 ${f1(R * 4.2 + 10)} 0Q${f1(R * 2.2)} 0 ${f1(-R * 0.2)} ${f1(R * 0.8)}Z" fill="${STREAM[b.kind]}" opacity="0.75"${calm ? '' : ' filter="url(#soft)"'}/></g>` : ''
+    const shape = tail + art
+    const path = orbit(th, d0, d1, turns, T)
+    const move = lite ? `transform="translate(${f1(x)} ${f1(y)})"` : ''
+    const motion = lite ? '' : `<animateMotion path="${path}" dur="${torn ? 50 : 70}s" fill="freeze"/>`
+    let s = ''
+    // every body shows the way it is going: a faint dotted trail spiralling from it into the hole (solid stream once it is torn)
+    const fall = fallPath(th, d0, diskIn * 1.08, torn ? -2.2 : -2.8, T, 0, lite ? 10 : 18, 3)
+    s += torn
+      ? `<path d="${fall}" fill="none" stroke="${STREAM[b.kind]}" stroke-width="${f1(Math.max(1.2, R * 0.45))}" stroke-linecap="round" opacity="0.45" filter="url(#soft)"/>`
+      : `<path d="${fall}" fill="none" stroke="${STREAM[b.kind]}" stroke-width="1.3" stroke-dasharray="2 7" stroke-linecap="round" opacity="0.35"/>`
+    s += `<g ${move}>${shape}${motion}</g>`
+    if (Math.sin(th) > 0) front += s
+    else back += s
+  }
+  return { back, front }
+}
+// the galactic core: the fixed instructions, present from the start, a golden bulge whose volume is their tokens (hole + core)
+function ctxCore(ctx: CtxView) {
+  if (ctx.core <= 0) return ''
+  const Rc = scalePx(ctx.window) * Math.cbrt(ctx.hole + ctx.core)
+  return `<circle cx="${CX}" cy="${CY}" r="${f1(Rc * 1.25)}" fill="url(#coreG)"/>`
+}
+// THE ONE NAMED FICTION: at a compaction a wormhole opens from the hole and carries the summary and the memory files written
+// this session up into "the brain" (the stored memory). Everything else on screen is the data.
+const BRAIN: [number, number] = [1390, 165]
+function wormhole(worm: WormBody[], window: number, rs: number, calm = false) {
+  const [bx, by] = BRAIN
+  const sx = CX + rs * 0.75
+  const sy = CY - rs * 0.66 // the throat opens at the hole's rim, so nothing rides across the shadow's face
+  const tube = `M${f1(sx)} ${f1(sy)}Q1230 ${f1(Math.min(470, sy))} ${bx} ${by}`
+  const big = Math.max(...worm.map(w => bodyPx(w.tokens, window)), 10)
+  const w0 = Math.max(rs * 0.9, big * 1.4)
+  let rings = ''
+  for (let i = 0; i < 9; i++) {
+    const u = i / 9
+    const x = (1 - u) * (1 - u) * sx + 2 * u * (1 - u) * 1230 + u * u * bx
+    const y = (1 - u) * (1 - u) * sy + 2 * u * (1 - u) * Math.min(470, sy) + u * u * by
+    const rx = w0 * (1 - u) + 16 * u
+    rings += `<ellipse cx="${f1(x)}" cy="${f1(y)}" rx="${f1(rx)}" ry="${f1(rx * 0.42)}" transform="rotate(-38 ${f1(x)} ${f1(y)})" fill="none" stroke="#9fdcff" stroke-width="${f1(2 + 3 * (1 - u))}" opacity="0"><animate attributeName="opacity" values="0;0.8;0.25" keyTimes="0;0.3;1" dur="2.4s" begin="${f2(0.4 + u * 0.8)}s" fill="freeze"/></ellipse>`
+  }
+  const r = rng(424242)
+  let nodes = ''
+  let links = ''
+  const pts: [number, number][] = []
+  for (let i = 0; i < 11; i++) {
+    const a = r() * Math.PI * 2
+    const q = 14 + r() * 40
+    pts.push([bx + Math.cos(a) * q, by + Math.sin(a) * q * 0.8])
+  }
+  pts.forEach(([x, y], i) => {
+    const [x2, y2] = pts[(i * 3 + 1) % pts.length]!
+    links += `M${f1(x)} ${f1(y)}L${f1(x2)} ${f1(y2)}`
+    nodes += `M${f1(x)} ${f1(y)}h0`
+  })
+  const brain = `<circle cx="${bx}" cy="${by}" r="95" fill="url(#brainG)" opacity="0"><animate attributeName="opacity" values="0;0.9;0.65" keyTimes="0;0.4;1" dur="4s" begin="0.6s" fill="freeze"/></circle><g opacity="0"><path d="${links}" stroke="#b8e6ff" stroke-width="1.2" opacity="0.55"/><path d="${nodes}" stroke="#eaf8ff" stroke-width="5" stroke-linecap="round"/><animate attributeName="opacity" values="0;1" dur="1.5s" begin="1s" fill="freeze"/></g>`
+  let ride = ''
+  worm.forEach((w, i) => {
+    const R = bodyPx(w.tokens, window)
+    const art = w.kind === 'summary'
+      ? `<circle r="${f1(R * 1.9)}" fill="url(#flashCore)"/><circle r="${f1(R)}" fill="#fff6e2"/>`
+      : `<circle r="${f1(R * 1.8)}" fill="url(#cometG)"/><circle r="${f1(R)}" fill="#8fe3ff"/>`
+    const b = 1.2 + i * 0.7
+    ride += `<g opacity="0">${art}<animateMotion path="${tube}" dur="3.6s" begin="${f2(b)}s" fill="freeze" keyPoints="0;1" keyTimes="0;1" calcMode="spline" keySplines="0.5 0 0.6 1"/><animate attributeName="opacity" values="0;1;1;0.35" keyTimes="0;0.08;0.85;1" dur="3.8s" begin="${f2(b)}s" fill="freeze"/></g>`
+  })
+  // calm (≥90%): the throat fades in, so it is two unfiltered strokes (a wide faint one and a narrower one) instead of a blur
+  const throat = calm
+    ? [[1.25, 0.12, 0.07], [0.7, 0.2, 0.11]].map(([w, a, b]) => `<path d="${tube}" fill="none" stroke="#7fc8ff" stroke-width="${f1(w0 * w!)}" stroke-linecap="round" opacity="0"><animate attributeName="opacity" values="0;${a};${b}" dur="2.4s" begin="0.4s" fill="freeze"/></path>`).join('')
+    : `<path d="${tube}" fill="none" stroke="#7fc8ff" stroke-width="${f1(w0 * 0.9)}" stroke-linecap="round" opacity="0" filter="url(#soft2)"><animate attributeName="opacity" values="0;0.28;0.16" dur="2.4s" begin="0.4s" fill="freeze"/></path>`
+  return throat + rings + brain + ride
+}
+
+export function spaceSvg(fill: number | null, opts: { burst?: boolean; ctx?: CtxView; lite?: boolean } = {}): string {
+  const ctx = opts.ctx
   const f = Math.max(0, Math.min(100, fill ?? 0))
   const k = f / 100
   const r = rng(20261126)
+  const calm = k >= CALM_K // from 90% nothing animated carries an SVG filter (see unstable())
 
   // the hole: its shadow grows with the window; the disk scales with it
-  const rs = holeRs(k) // shadow radius: visibly bigger every few percent, gigantic at the end (its size is its mass: holeMass)
+  // with the ledger, the hole's size is its real token mass on the bodies' own scale
+  const rs = ctx ? Math.max(10, scalePx(ctx.window) * Math.cbrt(ctx.hole)) : holeRs(k) // shadow radius: visibly bigger every few percent, gigantic at the end (its size is its mass: holeMass)
   const diskIn = rs * 1.18 // innermost stable orbit (3 Rs) vs the shadow (~2.6 Rs): just outside the shadow's edge
   const diskOut = rs * 3.0
   const heat = Math.pow(k, 0.9)
@@ -419,9 +554,11 @@ export function spaceSvg(fill: number | null, opts: { burst?: boolean } = {}): s
   sky.push(dots(skyDots))
 
   const stars = galaxyStars(k, diskOut, r)
-  const star = tornStar(k, rs, diskIn)
-  const planet = tornPlanet(k, rs, diskIn, r)
-  const streams = infall(k, diskOut, r)
+  // with the ledger every falling body is a real item, so the scripted star, planet, rain and infall are left out
+  const star = ctx ? { back: '', front: '' } : tornStar(k, rs, diskIn)
+  const planet = ctx ? { back: '', front: '' } : tornPlanet(k, rs, diskIn, r)
+  const streams = ctx ? '' : infall(k, diskOut, r)
+  const cb = ctx ? ctxBodies(ctx, rs, diskOut, diskIn, !!opts.lite, calm) : { back: '', front: '' }
   const armGlow = 0.5 * Math.pow(1 - k, 1.2) // the galaxy's own glow fades as it is eaten
   const outerGlow = 720 - 160 * k
 
@@ -443,7 +580,8 @@ export function spaceSvg(fill: number | null, opts: { burst?: boolean } = {}): s
     if (half === 'far') out += `<path d="M${f1(CX - diskIn * 1.04)} ${CY} A${f1(diskIn * 1.04)} ${f1(diskIn * 1.04 * DTILT)} 0 0 ${sweep} ${f1(CX + diskIn * 1.04)} ${CY}" fill="none" stroke="${hs[0]}" stroke-width="${f1(Math.max(1.5, rs * 0.04))}" opacity="0.6"/>`
     return out
   }
-  const flare = f >= 90 ? `<animate attributeName="opacity" values="${f2(diskGlow * 0.85)};${f2(Math.min(1, diskGlow * 1.1))};${f2(diskGlow * 0.85)}" dur="2.4s" repeatCount="indefinite"/>` : ''
+  // At ≥90% the disk holds still (a pulse under its blur would re-blur the whole disk every frame); the calm state's one
+  // heartbeat is the ring plus the quasar glow, both unfiltered.
 
   // light from the far side of the disk, bent over the top and under the bottom of the shadow (lensing)
   // The far half of the disk is bent by the hole's
@@ -484,13 +622,20 @@ export function spaceSvg(fill: number | null, opts: { burst?: boolean } = {}): s
       `<path d="M${CX} ${f1(y0)} L${f1(CX - w * 1.2)} ${f1(yEnd)} L${f1(CX + w * 1.2)} ${f1(yEnd)}Z" fill="url(#${g})" filter="url(#soft)"/>` +
       `<ellipse cx="${CX}" cy="${f1(y1)}" rx="${f1(lobeR)}" ry="${f1(lobeR * 0.55)}" fill="url(#lobe)" opacity="${f2(0.25 + 0.45 * jets)}" filter="url(#soft2)"/>`
   }
+  // calm (≥90%): the jets' group pulse sat over blurred beams, so the group holds still at its mid brightness; the knots
+  // (unfiltered) still race out along the jets
   const jet = jets > 0
-    ? `<g opacity="${f2(0.45 + 0.55 * jets)}">${beam(-1)}${beam(1)}${knots(-1)}${knots(1)}<animate attributeName="opacity" values="${f2(0.4 + 0.5 * jets)};${f2(0.5 + 0.5 * jets)};${f2(0.4 + 0.5 * jets)}" dur="3s" repeatCount="indefinite"/></g>`
+    ? calm
+      ? `<g opacity="${f2(0.45 + 0.5 * jets)}">${beam(-1)}${beam(1)}${knots(-1)}${knots(1)}</g>`
+      : `<g opacity="${f2(0.45 + 0.55 * jets)}">${beam(-1)}${beam(1)}${knots(-1)}${knots(1)}<animate attributeName="opacity" values="${f2(0.4 + 0.5 * jets)};${f2(0.5 + 0.5 * jets)};${f2(0.4 + 0.5 * jets)}" dur="3s" repeatCount="indefinite"/></g>`
     : ''
   // a quasar outshines its galaxy: past ~75% the core blazes with a four-point flare
+  // calm (≥90%): the blurred flare holds still and only the unfiltered glow breathes, once per ring, swelling as a ring leaves
   const qs = Math.max(0, (k - 0.72) / 0.28)
   const quasar = qs > 0
-    ? `<g opacity="${f2(qs)}"><circle cx="${CX}" cy="${CY}" r="${f1(diskOut * 0.75)}" fill="url(#qglow)"/><ellipse cx="${CX}" cy="${CY}" rx="${f1(diskOut * 1.6)}" ry="${f1(16 + rs * 0.09)}" fill="url(#spike)" filter="url(#soft2)"/><animate attributeName="opacity" values="${f2(qs * 0.8)};${f2(qs)};${f2(qs * 0.8)}" dur="2.2s" repeatCount="indefinite"/></g>`
+    ? calm
+      ? `<g opacity="${f2(qs)}"><circle cx="${CX}" cy="${CY}" r="${f1(diskOut * 0.75)}" fill="url(#qglow)" opacity="0.8"><animate attributeName="opacity" values="0.8;1;0.8" keyTimes="0;0.3;1" ${EASE2} dur="${RING_S}s" repeatCount="indefinite"/></circle><ellipse cx="${CX}" cy="${CY}" rx="${f1(diskOut * 1.6)}" ry="${f1(16 + rs * 0.09)}" fill="url(#spike)" opacity="0.9" filter="url(#soft2)"/></g>`
+      : `<g opacity="${f2(qs)}"><circle cx="${CX}" cy="${CY}" r="${f1(diskOut * 0.75)}" fill="url(#qglow)"/><ellipse cx="${CX}" cy="${CY}" rx="${f1(diskOut * 1.6)}" ry="${f1(16 + rs * 0.09)}" fill="url(#spike)" filter="url(#soft2)"/><animate attributeName="opacity" values="${f2(qs * 0.8)};${f2(qs)};${f2(qs * 0.8)}" dur="2.2s" repeatCount="indefinite"/></g>`
     : ''
 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" preserveAspectRatio="xMidYMid slice">
@@ -525,26 +670,36 @@ export function spaceSvg(fill: number | null, opts: { burst?: boolean } = {}): s
 <linearGradient id="jetDown" gradientUnits="userSpaceOnUse" x1="0" y1="${CY}" x2="0" y2="${CY + 500}"><stop offset="0" stop-color="#eaf4ff" stop-opacity="0.95"/><stop offset="0.55" stop-color="#9fc4ff" stop-opacity="0.45"/><stop offset="1" stop-color="#7fa8ff" stop-opacity="0"/></linearGradient>
 <radialGradient id="lobe" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#dcecff" stop-opacity="0.9"/><stop offset="0.5" stop-color="#9fbfff" stop-opacity="0.35"/><stop offset="1" stop-color="#7f9cff" stop-opacity="0"/></radialGradient>
 <radialGradient id="flash" cx="0.5" cy="0.5" r="0.62"><stop offset="0" stop-color="#ffffff" stop-opacity="1"/><stop offset="0.25" stop-color="#fff1d6" stop-opacity="0.75"/><stop offset="0.6" stop-color="#ffd9a8" stop-opacity="0.18"/><stop offset="1" stop-color="#ffd9a8" stop-opacity="0"/></radialGradient>
+<linearGradient id="jupB" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d8bf98"/><stop offset="0.18" stop-color="#f1e2c6"/><stop offset="0.3" stop-color="#b8875c"/><stop offset="0.42" stop-color="#efdcbc"/><stop offset="0.55" stop-color="#c4915f"/><stop offset="0.68" stop-color="#ead5b0"/><stop offset="0.82" stop-color="#b98a62"/><stop offset="1" stop-color="#d9c29e"/></linearGradient>
+<radialGradient id="gasA" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#e0a8ff" stop-opacity="0.85"/><stop offset="0.6" stop-color="#b07cff" stop-opacity="0.4"/><stop offset="1" stop-color="#8a5cff" stop-opacity="0"/></radialGradient>
+<radialGradient id="gasB" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#9fe6ff" stop-opacity="0.8"/><stop offset="0.6" stop-color="#5fb8ff" stop-opacity="0.35"/><stop offset="1" stop-color="#3f8fff" stop-opacity="0"/></radialGradient>
+<linearGradient id="cometT" x1="1" y1="0" x2="0" y2="0"><stop offset="0" stop-color="#e8f7ff" stop-opacity="0.85"/><stop offset="0.4" stop-color="#9fd8ff" stop-opacity="0.35"/><stop offset="1" stop-color="#6fb8ff" stop-opacity="0"/></linearGradient>
+<radialGradient id="cometG" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#e8f7ff" stop-opacity="0.9"/><stop offset="1" stop-color="#8fd0ff" stop-opacity="0"/></radialGradient>
+<radialGradient id="coreG" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#fff2cf" stop-opacity="0.85"/><stop offset="0.55" stop-color="#ffd27a" stop-opacity="0.5"/><stop offset="0.8" stop-color="#ffa64a" stop-opacity="0.18"/><stop offset="1" stop-color="#ff8a3a" stop-opacity="0"/></radialGradient>
+<radialGradient id="brainG" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#e6f6ff" stop-opacity="0.8"/><stop offset="0.4" stop-color="#8fc8ff" stop-opacity="0.35"/><stop offset="1" stop-color="#6a7cff" stop-opacity="0"/></radialGradient>
 <radialGradient id="flashCore" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#ffffff" stop-opacity="0.95"/><stop offset="0.5" stop-color="#ffe2b8" stop-opacity="0.45"/><stop offset="1" stop-color="#ffb86b" stop-opacity="0"/></radialGradient>
 </defs>
 <rect width="${W}" height="${H}" fill="url(#deep)"/>
 ${sky.join('')}
 <ellipse cx="${CX}" cy="${CY}" rx="${f1(outerGlow)}" ry="${f1(outerGlow * TILT * 1.25)}" fill="url(#galGlow)" opacity="${f2(armGlow)}"/>
-<g transform="translate(${CX} ${CY}) scale(1 ${TILT}) translate(${-CX} ${-CY})"><g><animateTransform attributeName="transform" type="rotate" from="0 ${CX} ${CY}" to="-360 ${CX} ${CY}" dur="720s" repeatCount="indefinite"/>${stars}<g filter="url(#soft)">${streams}</g></g></g>
-${rain(k, rs, diskOut, r)}
+<g transform="translate(${CX} ${CY}) scale(1 ${TILT}) translate(${-CX} ${-CY})"><g><animateTransform attributeName="transform" type="rotate" from="0 ${CX} ${CY}" to="-360 ${CX} ${CY}" dur="720s" repeatCount="indefinite"/>${stars}${streams ? `<g filter="url(#soft)">${streams}</g>` : ''}</g></g>
+${ctx ? ctxCore(ctx) : rain(k, rs, diskOut, r)}
 ${planet.back}
 ${star.back}
+${cb.back}
 ${jet}
 <circle cx="${CX}" cy="${CY}" r="${f1(diskOut * (1.15 + 0.45 * heat))}" fill="url(#halo)" opacity="${f2(0.2 + 0.4 * heat)}"/>
-<g opacity="${f2(diskGlow)}" filter="url(#diskBlur)">${flare}${ring('far')}</g>
+<g opacity="${f2(diskGlow)}" filter="url(#diskBlur)">${ring('far')}</g>
 <g opacity="${f2(diskGlow)}" filter="url(#lensBlur)">${lensTop}${lensBot}</g>
 ${quasar}
-${unstable(k, rs, diskOut)}
-${opts.burst ? burst().behind : ''}
+${unstable(k, diskOut)}
+${opts.burst || ctx?.worm ? burst().behind : ''}
 <circle cx="${CX}" cy="${CY}" r="${f1(rs)}" fill="#000000"/>
 <circle cx="${CX}" cy="${CY}" r="${f1(rs * 1.03)}" fill="none" stroke="url(#rim)" stroke-width="${f1(Math.max(1.2, rs * 0.03))}" filter="url(#soft)"/>
 ${planet.front}${star.front}
 <g opacity="${f2(diskGlow)}" filter="url(#diskBlur)">${ring('near')}</g>
-${opts.burst ? burst().front : ''}
+${cb.front}
+${opts.burst || ctx?.worm ? burst().front : ''}
+${ctx?.worm ? wormhole(ctx.worm, ctx.window, rs, calm) : ''}
 </svg>`
 }
