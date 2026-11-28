@@ -1,0 +1,15 @@
+{
+  "name": "keaton-simons",
+  "owner": {
+    "name": "Keaton Simons"
+  },
+  "metadata": {
+    "description": "Keaton Simons's mods for Claude."
+  },
+  "plugins": [
+    {
+      "name": "snow-globe",
+      "source": "./"
+    }
+  ]
+}
